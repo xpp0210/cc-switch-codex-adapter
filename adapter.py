@@ -9,6 +9,7 @@ dependencies (stdlib only).
 
 import http.client
 import json
+import re
 import socket
 import ssl
 import sys
@@ -67,35 +68,31 @@ def responses_to_messages(body):
         if inp.strip():
             non_system.append({"role": "user", "content": inp})
     elif isinstance(inp, list):
+        # First pass: classify items into structured entries
+        classified = []
         for item in inp:
             if not isinstance(item, dict):
                 text = extract_text(item)
                 if text:
-                    non_system.append({"role": "user", "content": text})
+                    classified.append({"_type": "text", "role": "user", "content": text})
                 continue
 
             typ = item.get("type")
 
             if typ == "function_call_output":
-                non_system.append({
-                    "role": "tool",
+                classified.append({
+                    "_type": "fc_output",
                     "tool_call_id": item.get("call_id") or item.get("id") or "call_unknown",
                     "content": extract_text(item.get("output")),
                 })
                 continue
 
             if typ == "function_call":
-                non_system.append({
-                    "role": "assistant",
-                    "content": None,
-                    "tool_calls": [{
-                        "id": item.get("call_id") or item.get("id") or "call_unknown",
-                        "type": "function",
-                        "function": {
-                            "name": item.get("name") or "unknown",
-                            "arguments": item.get("arguments") or "{}",
-                        },
-                    }],
+                classified.append({
+                    "_type": "fc",
+                    "tool_call_id": item.get("call_id") or item.get("id") or "call_unknown",
+                    "name": item.get("name") or "unknown",
+                    "arguments": item.get("arguments") or "{}",
                 })
                 continue
 
@@ -115,7 +112,43 @@ def responses_to_messages(body):
             if not text and typ:
                 text = extract_text(item)
             if text:
-                non_system.append({"role": role, "content": text})
+                classified.append({"_type": "text", "role": role, "content": text})
+
+        # Second pass: merge consecutive function_calls into one assistant message
+        i = 0
+        while i < len(classified):
+            entry = classified[i]
+            if entry["_type"] == "fc":
+                tool_calls = []
+                while i < len(classified) and classified[i]["_type"] == "fc":
+                    fc = classified[i]
+                    tool_calls.append({
+                        "id": fc["tool_call_id"],
+                        "type": "function",
+                        "function": {
+                            "name": fc["name"],
+                            "arguments": fc["arguments"],
+                        },
+                    })
+                    i += 1
+                non_system.append({
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": tool_calls,
+                })
+            elif entry["_type"] == "fc_output":
+                non_system.append({
+                    "role": "tool",
+                    "tool_call_id": entry["tool_call_id"],
+                    "content": entry["content"],
+                })
+                i += 1
+            else:
+                non_system.append({
+                    "role": entry["role"],
+                    "content": entry["content"],
+                })
+                i += 1
 
     messages = []
     if system_parts:
@@ -150,6 +183,60 @@ def responses_tools_to_chat_tools(tools):
         })
     return result
 
+
+# ── think-tag filter ─────────────────────────────────────────────────────
+
+_THINK_TAG_RE = re.compile(r"<think\b.*?</think\s*>", re.DOTALL | re.IGNORECASE)
+
+
+def strip_think_tags(text):
+    """Remove <think..>..</think > blocks from complete text."""
+    return _THINK_TAG_RE.sub("", text)
+
+
+class _ThinkFilter:
+    """Incrementally strips <think..>..</think > blocks from streaming text."""
+
+    def __init__(self):
+        self._in_think = False
+        self._buf = ""
+
+    def feed(self, chunk):
+        self._buf += chunk
+        parts = []
+        while True:
+            if self._in_think:
+                pos = self._buf.find("</think")
+                if pos == -1:
+                    self._buf = self._buf[-7:] if len(self._buf) > 7 else self._buf
+                    break
+                gt = self._buf.find(">", pos)
+                nl = self._buf.find("\n", pos)
+                if gt != -1 and (nl == -1 or gt <= nl):
+                    self._in_think = False
+                    self._buf = self._buf[gt + 1:]
+                elif nl != -1:
+                    self._in_think = False
+                    self._buf = self._buf[nl + 1:]
+                else:
+                    self._buf = self._buf[pos:]
+                    break
+            else:
+                pos = self._buf.find("<think")
+                if pos == -1:
+                    if len(self._buf) > 5:
+                        parts.append(self._buf[:-5])
+                        self._buf = self._buf[-5:]
+                    break
+                parts.append(self._buf[:pos])
+                self._in_think = True
+                self._buf = self._buf[pos + 6:]
+        return "".join(parts)
+
+    def flush(self):
+        result = "" if self._in_think else self._buf
+        self._buf = ""
+        return result
 
 # ── SSE / response builders ──────────────────────────────────────────────
 
@@ -411,6 +498,7 @@ class Handler(BaseHTTPRequestHandler):
         msg_item_id = "msg_" + uuid.uuid4().hex
         text_started = False
         tool_calls = {}
+        think_filter = _ThinkFilter()
         tool_item_ids = {}
         usage = None
 
@@ -432,18 +520,20 @@ class Handler(BaseHTTPRequestHandler):
 
                 content_delta = delta.get("content")
                 if content_delta is not None:
-                    if not text_started:
-                        self._start_text_item(response_id, msg_item_id, 0)
-                        text_started = True
-                    content_text += content_delta
-                    self._sw("response.output_text.delta", {
-                        "type": "response.output_text.delta",
-                        "response_id": response_id,
-                        "item_id": msg_item_id,
-                        "output_index": 0,
-                        "content_index": 0,
-                        "delta": content_delta,
-                    })
+                    filtered = think_filter.feed(content_delta)
+                    if filtered:
+                        if not text_started:
+                            self._start_text_item(response_id, msg_item_id, 0)
+                            text_started = True
+                        content_text += filtered
+                        self._sw("response.output_text.delta", {
+                            "type": "response.output_text.delta",
+                            "response_id": response_id,
+                            "item_id": msg_item_id,
+                            "output_index": 0,
+                            "content_index": 0,
+                            "delta": filtered,
+                        })
 
                 tc_deltas = delta.get("tool_calls")
                 if tc_deltas:
@@ -493,6 +583,21 @@ class Handler(BaseHTTPRequestHandler):
                 self._start_text_item(response_id, msg_item_id, 0)
                 text_started = True
                 content_text = f"Upstream stream error: {exc}"
+
+        remaining = think_filter.flush()
+        if remaining:
+            if not text_started:
+                self._start_text_item(response_id, msg_item_id, 0)
+                text_started = True
+            content_text += remaining
+            sse_write(self, "response.output_text.delta", {
+                "type": "response.output_text.delta",
+                "response_id": response_id,
+                "item_id": msg_item_id,
+                "output_index": 0,
+                "content_index": 0,
+                "delta": remaining,
+            })
 
         output_items = []
         if text_started:
@@ -635,7 +740,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _chat_msg_to_output(self, message):
         output = []
-        text = message.get("content") or ""
+        text = strip_think_tags(message.get("content") or "")
         if text:
             output.append(build_message_item(text))
         for call in message.get("tool_calls") or []:
