@@ -387,7 +387,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def _build_upstream(self, body):
         messages = responses_to_messages(body)
-        model = self.server.model_override or body.get("model", "")
+        incoming_model = body.get("model", "")
+        model = self.server.model_map.get(
+            incoming_model, self.server.model_override or incoming_model
+        )
         upstream_body = {
             "model": model,
             "messages": messages,
@@ -799,6 +802,10 @@ def main():
         help="Route model prefix to upstream URL (repeatable). e.g. --route MiniMax=https://api.minimaxi.com/v1",
     )
     parser.add_argument(
+        "--model-map", action="append", default=[], metavar="FROM=TO",
+        help="Map incoming model name to actual model (repeatable). e.g. --model-map gpt-4o=MiniMax-M2.7",
+    )
+    parser.add_argument(
         "--log-file", default="", metavar="PATH",
         help="Write logs to file instead of stdout (for background mode)",
     )
@@ -813,6 +820,14 @@ def main():
         prefix = prefix.strip().lower()
         url = url.strip().rstrip("/")
         routes[prefix] = url
+
+    model_map = {}
+    for m in args.model_map:
+        if "=" not in m:
+            print(f"Warning: ignoring bad --model-map '{m}' (expected FROM=TO)")
+            continue
+        src, dst = m.split("=", 1)
+        model_map[src.strip()] = dst.strip()
 
     if args.log_file:
         import atexit, pathlib
@@ -831,12 +846,15 @@ def main():
     server.upstream_url = args.upstream.rstrip("/") if args.upstream else ""
     server.routes = routes
     server.model_override = args.model
+    server.model_map = model_map
     server.ssl_context = ssl.create_default_context()
 
     print(f"cc-switch-codex-adapter v1.3")
     print(f"  listen:   http://{args.host}:{args.port}")
     if server.model_override:
         print(f"  model:    {server.model_override}")
+    for src, dst in model_map.items():
+        print(f"  map:      {src} -> {dst}")
     for prefix, url in routes.items():
         print(f"  route:    {prefix}* -> {url}")
     if server.upstream_url:
