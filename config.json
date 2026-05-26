@@ -8,10 +8,10 @@
       "model": "MiniMax-M2.7",
       "model_map": {
 		"gpt-5.5": "MiniMax-M2.7",
-        "gpt-5.4": "MiniMax-M2.6",
-        "gpt-5.4-mini": "MiniMax-M2.6",
-        "gpt-5.3-codex": "MiniMax-M2.6",
-        "gpt-5.2": "MiniMax-M2.6"
+        "gpt-5.4": "MiniMax-M2.7",
+        "gpt-5.4-mini": "MiniMax-M2.7",
+        "gpt-5.3-codex": "MiniMax-M2.7",
+        "gpt-5.2": "MiniMax-M2.7"
 	  }
     },
     {
